@@ -71,6 +71,7 @@ CANDLE_REFRESH_SECONDS = 30
 
 STOP_LOSS = 0.015
 TAKE_PROFIT = 0.03
+SESSION_EXIT_TIME = clock_time(18, 40)
 
 # Общие ограничения для всего портфеля
 DAILY_LOSS_LIMIT = 100
@@ -629,7 +630,7 @@ def market_is_open():
     return (
         clock_time(9, 50)
         <= now.time()
-        < clock_time(18, 45)
+        < SESSION_EXIT_TIME
     )
 
 
@@ -652,9 +653,6 @@ def check_candle_freshness(history):
     now_ts = int(time.time())
 
     candle_age = now_ts - (candle_time + TIMEFRAME)
-
-    if not market_is_open():
-        return True
 
     if candle_age > MAX_CANDLE_AGE:
 
@@ -758,9 +756,9 @@ def execute_order(api, state, security, side, volume, price):
             "но позиция всё ещё присутствует."
         )
 
-    state["pending_orders"].pop(security, None)
-
-    save_state(state)
+    if side == "BUY":
+        state["pending_orders"].pop(security, None)
+        save_state(state)
 
 
 # ============================================================
@@ -775,7 +773,6 @@ def manage_position(api, state, security, candle, price):
         return
 
     entry = float(position["entry"])
-    volume = int(position["volume"])
 
     stop_price = entry * (1 - STOP_LOSS)
     target_price = entry * (1 + TAKE_PROFIT)
@@ -796,56 +793,40 @@ def manage_position(api, state, security, candle, price):
         exit_reason = "TAKE PROFIT"
         exit_price = target_price
 
-    now = datetime.now(TZ)
+    if exit_reason:
+        close_position(api, state, security, exit_reason, exit_price)
 
-    if (
-        now.weekday() < 5
-        and now.time() >= clock_time(18, 40)
-    ):
 
-        exit_reason = "END OF SESSION"
-        exit_price = price
+def close_position(api, state, security, reason, estimated_price=None):
+    position = state["positions"][security]
+    volume = int(position["volume"])
+    log.warning("[%s] %s: отправляем SELL на %s лот(ов)", security, reason, volume)
+    execute_order(api, state, security, "SELL", volume, estimated_price)
 
-    if not exit_reason:
-        return
+    if estimated_price is not None:
+        entry = float(position["entry"])
+        pnl = (estimated_price - entry) * volume * SHARES_PER_LOT[security]
+        if pnl < 0:
+            state["daily_loss"] += abs(pnl)
+        log.info("[%s] Расчётный результат: %.2f ₽", security, pnl)
+    else:
+        log.info("[%s] Цена исполнения и результат не рассчитаны", security)
 
-    log.warning(
-        "[%s] %s. Вход: %.2f. Расчётная цена выхода: %.2f",
-        security,
-        exit_reason,
-        entry,
-        exit_price
-    )
-
-    execute_order(
-        api,
-        state,
-        security,
-        "SELL",
-        volume,
-        exit_price
-    )
-
-    shares = SHARES_PER_LOT[security]
-
-    pnl = (
-        exit_price - entry
-    ) * volume * shares
-
-    if pnl < 0:
-
-        state["daily_loss"] += abs(pnl)
-
-    state["positions"].pop(security, None)
-
+    state["positions"].pop(security)
+    state["pending_orders"].pop(security)
     save_state(state)
+    log.info("[%s] Позиция закрыта по данным Cassandra", security)
 
-    log.info(
-        "[%s] Позиция закрыта. "
-        "Расчётный результат: %.2f ₽",
-        security,
-        pnl
-    )
+
+def close_session_positions(api, state):
+    now = datetime.now(TZ)
+    if now.weekday() >= 5 or now.time() < SESSION_EXIT_TIME:
+        return False
+
+    for security in list(state["positions"]):
+        close_position(api, state, security, "END OF SESSION")
+
+    return True
 
 
 # ============================================================
@@ -938,7 +919,7 @@ def process_security(api, state, security):
             security, price, candle_time, len(signal_df), signal
         )
 
-        if signal == "BUY":
+        if signal == "BUY" and market_is_open():
             volume = int(LOT_SIZE[security])
 
             log.warning(
@@ -1047,6 +1028,8 @@ def run_bot():
             reset_daily_limits(state)
 
             for security in SECURITIES:
+                if close_session_positions(api, state):
+                    break
 
                 process_security(
                     api,
